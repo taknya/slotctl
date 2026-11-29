@@ -24,6 +24,7 @@ type poolAcquire struct {
 	Holder    string         `json:"holder"`
 	Ports     map[string]int `json:"ports"`
 	ExpiresAt string         `json:"expires_at"`
+	Downing   bool           `json:"downing"`
 }
 
 func acquirePool(t *testing.T, e *testEnv, cwd string, pool ...string) poolAcquire {
@@ -52,6 +53,7 @@ type poolSlot struct {
 	State     string         `json:"state"`
 	Holder    string         `json:"holder"`
 	ExpiresAt string         `json:"expires_at"`
+	Downing   bool           `json:"downing"`
 	Ports     map[string]int `json:"ports"`
 }
 

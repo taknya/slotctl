@@ -278,7 +278,11 @@ func (a *App) printNoSlot(ne *lease.NoSlotError, asJSON bool) {
 	}
 	hs := make([]holderJSON, 0, len(ne.Leases))
 	for _, l := range ne.Leases {
-		fmt.Fprintf(&b, "\n  slot %d: %s（期限 %s）", l.Slot, l.Holder, a.formatTime(l.ExpiresAt))
+		note := ""
+		if l.DownStartedAt != 0 {
+			note = "・down中"
+		}
+		fmt.Fprintf(&b, "\n  slot %d: %s（期限 %s%s）", l.Slot, l.Holder, a.formatTime(l.ExpiresAt), note)
 		hs = append(hs, holderJSON{l.Slot, l.Holder, a.formatTime(l.ExpiresAt)})
 	}
 	fmt.Fprintln(a.Stderr, "slotctl:", b.String())
@@ -361,6 +365,7 @@ type statusSlot struct {
 	State             lease.State    `json:"state"`
 	Holder            string         `json:"holder,omitempty"`
 	ExpiresAt         string         `json:"expires_at,omitempty"`
+	Downing           bool           `json:"downing,omitempty"`
 	Ports             map[string]int `json:"ports"`
 }
 
@@ -382,7 +387,7 @@ func (a *App) status(args []string) error {
 	if asJSON {
 		out := make([]statusSlot, len(slots))
 		for i, st := range slots {
-			out[i] = statusSlot{Pool: st.Pool, Slot: st.Slot, Name: st.Name, State: st.State, Holder: st.Holder, Ports: ports.Map(st.Ports), OperationsDefined: st.OperationsDefined}
+			out[i] = statusSlot{Pool: st.Pool, Slot: st.Slot, Name: st.Name, State: st.State, Holder: st.Holder, Downing: st.Downing, Ports: ports.Map(st.Ports), OperationsDefined: st.OperationsDefined}
 			if st.State != lease.Free {
 				out[i].ExpiresAt = a.formatTime(st.ExpiresAt)
 			}
@@ -403,7 +408,11 @@ func (a *App) status(args []string) error {
 		if !st.OperationsDefined {
 			operations = "未定義（downなし）"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", st.Pool, st.Slot, st.Name, st.State, holder, exp, portList(st.Ports), operations)
+		state := string(st.State)
+		if st.Downing {
+			state += "（down中）"
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", st.Pool, st.Slot, st.Name, state, holder, exp, portList(st.Ports), operations)
 	}
 	return tw.Flush()
 }

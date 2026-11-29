@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 type testEnv struct {
 	t    *testing.T
 	home string
+	mu   sync.Mutex // nowを、背景で動く命令と同時に読み書きするため
 	now  time.Time
 }
 
@@ -30,14 +32,24 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 }
 
-func (e *testEnv) advance(d time.Duration) { e.now = e.now.Add(d) }
+func (e *testEnv) advance(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = e.now.Add(d)
+}
+
+func (e *testEnv) clock() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.now
+}
 
 // run は、cwdでslotctlを実行して、終了code・stdout・stderrを返す。
 func (e *testEnv) run(cwd string, args ...string) (int, string, string) {
 	e.t.Helper()
 	var out, errb bytes.Buffer
 	app := &App{
-		Now: func() time.Time { return e.now },
+		Now: e.clock,
 		Getenv: func(k string) string {
 			switch k {
 			case "SLOTCTL_HOME", "HOME":

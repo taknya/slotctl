@@ -20,6 +20,8 @@ const DBName = "state.db"
 
 // schemaVersion は、state.dbのschemaの版（PRAGMA user_version）。
 // 1はv0.1.0（leaseが(project, slot)で決まる）。2はpoolを持つ。3はprojectを名前だけで識別する。
+// leases.down_started_at（down中の印）は、既定値0の列を足すだけの互換な変更なので、版は3のままにする。
+// 古い版のslotctlも同じstate.dbを使い続けられる（その版はこの列を知らず、downの間もtransactionを握る）。
 const schemaVersion = 3
 
 // projects.port_baseはprojectの最初のpool用に確保する帯。各poolの帯はpool_bandsに記録する。
@@ -42,9 +44,13 @@ CREATE TABLE leases (
 	acquired_at INTEGER NOT NULL,
 	renewed_at INTEGER NOT NULL,
 	expires_at INTEGER NOT NULL,
+	down_started_at INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (project, pool, slot)
 );
 `
+
+// addDownStartedAtSQL は、v0.7.0で足した列である。0はdown中でない。
+const addDownStartedAtSQL = `ALTER TABLE leases ADD COLUMN down_started_at INTEGER NOT NULL DEFAULT 0;`
 
 // migrateV1SQL は、v0.1.0のstate.dbを引き継ぐ。既存のleaseは既定poolのもの、port帯（projects.port_base）は既定poolの帯のまま。
 const migrateV1SQL = `
@@ -82,6 +88,9 @@ type Lease struct {
 	AcquiredAt int64
 	RenewedAt  int64
 	ExpiresAt  int64
+	// DownStartedAt は、downを始めた時刻（Unix秒）。0ならdown中でない。
+	// downはtransactionの外で走るので、走っている間はこの印で他のprocessから守る。
+	DownStartedAt int64
 }
 
 // Store は、state.dbを開いたものである。
@@ -128,7 +137,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		return err
 	}
 	if cur == schemaVersion {
-		return nil
+		has, err := s.hasDownStartedAt(ctx)
+		if err != nil || has {
+			return err
+		}
 	}
 	return s.Tx(ctx, func(tx *sql.Tx) error {
 		var v int
@@ -137,7 +149,13 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		switch {
 		case v == schemaVersion:
-			return nil
+			// 版は同じで、down_started_atの列だけが無いstate.dbに足す（他のprocessが先に足したかもしれない）。
+			has, err := hasColumn(ctx, tx, "leases", "down_started_at")
+			if err != nil || has {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, addDownStartedAtSQL)
+			return err
 		case v > schemaVersion:
 			return fmt.Errorf("state.db は新しい版のslotctlが作ったものです（schema %d、この版は%d）", v, schemaVersion)
 		case v == 0:
@@ -158,9 +176,35 @@ func (s *Store) migrate(ctx context.Context) error {
 				}
 			}
 		}
+		if v != 0 {
+			has, err := hasColumn(ctx, tx, "leases", "down_started_at")
+			if err != nil {
+				return err
+			}
+			if !has {
+				if _, err := tx.ExecContext(ctx, addDownStartedAtSQL); err != nil {
+					return err
+				}
+			}
+		}
 		_, err := tx.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 		return err
 	})
+}
+
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func hasColumn(ctx context.Context, q queryRower, table, column string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n)
+	return n > 0, err
+}
+
+// hasDownStartedAt は、書き込みのlockを取らずに列の有無を見る（renewなどの速さを保つ）。
+func (s *Store) hasDownStartedAt(ctx context.Context) (bool, error) {
+	return hasColumn(ctx, s.db, "leases", "down_started_at")
 }
 
 // Tx は、BEGIN IMMEDIATEのtransactionでfnを実行する。fnがerrorを返したらrollbackする。
@@ -270,11 +314,14 @@ func ProjectBase(ctx context.Context, tx *sql.Tx, name string) (base int, found 
 }
 
 // LeaseColumns は、leasesの列。
-const LeaseColumns = `project, pool, slot, holder, acquired_at, renewed_at, expires_at`
+const LeaseColumns = `project, pool, slot, holder, acquired_at, renewed_at, expires_at, down_started_at`
+
+// insertColumns は、InsertLeaseが書く列。down_started_atは既定値0（down中でない）にする。
+const insertColumns = `project, pool, slot, holder, acquired_at, renewed_at, expires_at`
 
 func scanLease(row interface{ Scan(...any) error }) (Lease, error) {
 	var l Lease
-	err := row.Scan(&l.Project, &l.Pool, &l.Slot, &l.Holder, &l.AcquiredAt, &l.RenewedAt, &l.ExpiresAt)
+	err := row.Scan(&l.Project, &l.Pool, &l.Slot, &l.Holder, &l.AcquiredAt, &l.RenewedAt, &l.ExpiresAt, &l.DownStartedAt)
 	return l, err
 }
 
@@ -325,7 +372,7 @@ func LeaseOfHolder(ctx context.Context, tx *sql.Tx, project, pool, holder string
 
 // InsertLease は、leaseを作る。
 func InsertLease(ctx context.Context, tx *sql.Tx, l Lease) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO leases(`+LeaseColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+	_, err := tx.ExecContext(ctx, `INSERT INTO leases(`+insertColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		l.Project, l.Pool, l.Slot, l.Holder, l.AcquiredAt, l.RenewedAt, l.ExpiresAt)
 	return err
 }
@@ -356,5 +403,20 @@ func ExtendHolder(ctx context.Context, tx *sql.Tx, project, holder string, renew
 func DeleteLease(ctx context.Context, tx *sql.Tx, l Lease) error {
 	_, err := tx.ExecContext(ctx, `DELETE FROM leases WHERE project = ? AND pool = ? AND slot = ? AND holder = ? AND acquired_at = ?`,
 		l.Project, l.Pool, l.Slot, l.Holder, l.AcquiredAt)
+	return err
+}
+
+// MarkDowning は、そのleaseがまだ同じ貸し出しであるときだけ、down中の印（startedAt）を付ける。
+func MarkDowning(ctx context.Context, tx *sql.Tx, l Lease, startedAt int64) error {
+	_, err := tx.ExecContext(ctx, `UPDATE leases SET down_started_at = ? WHERE project = ? AND pool = ? AND slot = ? AND holder = ? AND acquired_at = ?`,
+		startedAt, l.Project, l.Pool, l.Slot, l.Holder, l.AcquiredAt)
+	return err
+}
+
+// ClearDowning は、自分が付けた印（l.DownStartedAt）がまだ残っているときだけ消す。
+// 古い印を見て別のprocessがやり直していたら、その印は消さない。
+func ClearDowning(ctx context.Context, tx *sql.Tx, l Lease) error {
+	_, err := tx.ExecContext(ctx, `UPDATE leases SET down_started_at = 0 WHERE project = ? AND pool = ? AND slot = ? AND holder = ? AND acquired_at = ? AND down_started_at = ?`,
+		l.Project, l.Pool, l.Slot, l.Holder, l.AcquiredAt, l.DownStartedAt)
 	return err
 }
