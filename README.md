@@ -32,6 +32,7 @@ slotctlは、実行環境を「worktreeの持ち物」から「machineが持つ�
 - `acquire <pool>`は、同じholderの枠を延長するか、全poolの期限切れを片付けてから最小番号の空き枠を貸す。
 - `reclaim`は、全poolで最後のハートビートから`reclaim_after`たった枠を片付ける。
 - 枠の中身はprojectのcommandが扱う。slotctlはDB・Docker・Simulatorの知識を持たない。`down`が成功した枠だけを空きにする。
+- `down`は状態DBのtransactionの外で走らせ、`down_timeout`（既定5分）を超えたらprocess groupごと止めて失敗にする。固まった`down`が、他のprocessの`acquire`・`status`・`renew`を止めることはない（「downの実行とtimeout」）。
 - 状態はmachineに1つのSQLiteにあり、出来事は記録（JSON Lines）に残る。
 
 単一のGo binaryで、SQLiteはpure-Go（`modernc.org/sqlite`）。
@@ -50,7 +51,7 @@ miseで版を固定するなら、repositoryの`mise.toml`に書く。
 
 ```toml
 [tools]
-"github:taknya/slotctl" = "0.5.0"
+"github:taknya/slotctl" = "0.7.0"
 ```
 
 Goがあれば`go install`でも入る。
@@ -91,18 +92,20 @@ project = "myapp"
 [lease]
 ttl = "10m"                  # ハートビートで「今＋ttl」にする。既定10m
 reclaim_after = "30m"        # 最後のハートビートから回収まで。既定30m
+down_timeout = "5m"          # downを打ち切るまで。既定5m。1秒以上
 
 [pools.dev]
 ports = ["web", "db"]        # 枠ごとに割り当てるportの名前
 # up = "..."                # 任意。新しく借りたときに走るcommand
 # 借りるだけにする場合はupを省き、必要なものを利用者が起動する。
 down = "bin/dev slot down"   # 枠の中身を全て止める
+# down_timeout = "10m"       # 任意。このpoolだけdownのtimeoutを変える（[lease]の値より優先）
 
 [pools.billing]
 down = "bin/dev slot down"
 ```
 
-poolは`[pools.<名前>]`で宣言する。名前は`^[a-z][a-z0-9-]*$`で、全poolに同じ規則が適用される。`up`・`down`・`ports`は省略できる。`ttl`・`reclaim_after`は1秒以上のdurationで、全poolに共通。未知のkeyは設定の誤りにする。`[slots]`・`[ports]`・`[commands]`は使えない。
+poolは`[pools.<名前>]`で宣言する。名前は`^[a-z][a-z0-9-]*$`で、全poolに同じ規則が適用される。`up`・`down`・`ports`・`down_timeout`は省略できる。`ttl`・`reclaim_after`・`down_timeout`は1秒以上のdurationで、`ttl`・`reclaim_after`は全poolに共通、`down_timeout`は`[lease]`が全poolの既定でpoolごとに上書きできる（timeoutを無くすことはできない）。未知のkeyは設定の誤りにする。`[slots]`・`[ports]`・`[commands]`は使えない。
 
 ### machineの設定（枠の定義）
 
@@ -157,14 +160,16 @@ slotctl status [--json]          全poolの全枠の状態を出す
 
 ### acquire
 
-1つのtransaction（`BEGIN IMMEDIATE`）で次の順に決める。
+状態DBのtransaction（`BEGIN IMMEDIATE`）で次の順に決める。
 
-1. 同じholderのそのpoolの枠があれば延長して返す。commandも記録も走らせない。
-2. projectの全poolの期限切れの枠を、それぞれ元のholderのenvとcwdで`down`して空ける（holderのdirectoryが無ければ、`slotctl.toml`のある場所をcwdにする）。
-3. 指定poolの空き枠から、最も小さい番号を貸す。
-4. 空きが無ければ終了code 3。そのpoolのholderと期限を表示する。
+1. 同じholderのそのpoolの枠があれば延長して返す。commandも記録も走らせない。ただし、その枠が`down`中（または`down`が途中で終わったまま）なら、延長せず終了code 1で終わる（次の「downの実行とtimeout」）。
+2. projectの全poolの期限切れの枠を、それぞれ元のholderのenvとcwdで`down`して空ける（holderのdirectoryが無ければ、`slotctl.toml`のある場所をcwdにする）。`down`は、期限切れの枠に「down中」の印を付けてtransactionを閉じてから走らせ、終わったらtransactionを開き直して結果を反映する。他のprocessが`down`中の枠は、そのprocessに任せる。
+3. 指定poolの空き枠から、最も小さい番号を貸す。`down`中の枠はleaseが残っているので貸さない。
+4. 空きが無ければ終了code 3。そのpoolのholderと期限（`down`中の枠はその旨）を表示する。
 
-`down`が失敗した枠は貸出中のまま保持し、枠の名前と失敗の内容をstderrに出す。他に空きがあればそれを貸す。新しく借りたときだけ、transactionの外で任意の`up`を走らせる。`up`が失敗したらleaseを消して終了code 1で終わる。
+期限切れの枠が無ければ、1〜4を1つのtransactionで行い、別のprocessへの二重割当を防ぐ。期限切れの枠があるときは、`down`の前後で2回に分かれるが、貸す枠の選択と記録は1つのtransactionの中で行うので、二重割当は起きない。
+
+`down`が失敗した枠は貸出中のまま保持し、枠の名前と失敗の内容をstderrに出す。他に空きがあればそれを貸す。新しく借りたときだけ、任意の`up`を走らせる。`up`が失敗したらleaseを消して終了code 1で終わる。`up`にtimeoutは無い。
 
 ```text
 $ slotctl acquire dev
@@ -182,17 +187,19 @@ holderの全poolの最後のハートビートを今にし、期限を「今＋t
 
 ### release
 
-poolを指定すればそのpoolの、省略すればholderの全poolの枠を返す。各枠の`down`が成功してからleaseを消す。失敗した枠は保持し、他の枠の返却は続ける。枠の名前と失敗の内容をstderrと記録へ出し、終了code 1で終わる。次の`release`・`acquire`・`reclaim`で再試行できる。machineから消えたpoolもrepositoryに操作が残れば返せる。repositoryから操作の宣言が消えたpoolのleaseは、`down`を実行できないため保持して知らせる。返す枠が無ければ何もせず0。`slotctl.toml`が無い場所でも0で終わる。
+poolを指定すればそのpoolの、省略すればholderの全poolの枠を返す。各枠の`down`が成功してからleaseを消す（`down`は状態DBのtransactionの外で走らせ、`down_timeout`で打ち切る）。失敗（timeoutを含む）した枠は保持し、他の枠の返却は続ける。別のprocessが`down`中の枠は二重に走らせず、失敗として知らせる。枠の名前と失敗の内容をstderrと記録へ出し、終了code 1で終わる。次の`release`・`acquire`・`reclaim`で再試行できる。machineから消えたpoolもrepositoryに操作が残れば返せる。repositoryから操作の宣言が消えたpoolのleaseは、`down`を実行できないため保持して知らせる。返す枠が無ければ何もせず0。`slotctl.toml`が無い場所でも0で終わる。
 
 ### reclaim
 
-引数は取らない。projectの全poolで、最後のハートビートから`reclaim_after`以上たった枠を、使っている最中でも`down`して空ける。空ける枠が無ければ出力も記録もなく0で終わる。holderのdirectoryが無い枠も、`slotctl.toml`のある場所をcwdにして`down`し、成功すれば空ける。`down`が失敗した枠は保持し、失敗を知らせて終了code 1で終わる。他の枠の回収は続け、次回に再試行する。`slotctl.toml`が無い場所では0で終わる。
+引数は取らない。projectの全poolで、最後のハートビートから`reclaim_after`以上たった枠を、使っている最中でも`down`して空ける。空ける枠が無ければ出力も記録もなく0で終わる。holderのdirectoryが無い枠も、`slotctl.toml`のある場所をcwdにして`down`し、成功すれば空ける。`down`が失敗（timeoutを含む）した枠は保持し、失敗を知らせて終了code 1で終わる。他の枠の回収は続け、次回に再試行する。別のprocessが`down`中の枠は、そのprocessに任せて何もしない。`slotctl.toml`が無い場所では0で終わる。
 
 ### status
 
 machineが定義する全poolの枠と、保持している貸出中の枠をpool名順・番号順で表示する。repositoryに操作の宣言が無いpoolも表示し、`OPERATIONS`列に未定義（downなし）を示す。JSONでは`operations_defined`で表す。
 
 枠の数を減らしても上位番号の貸出は残り、返却・回収後に消える。poolを削除した場合も貸出は残り、空きを作らない。machineに定義も貸出も無ければ空一覧で成功する。増やした枠は次の`acquire`から使える。
+
+`down`中の枠は`lent`のまま、JSONでは`"downing": true`（表では`lent（down中）`）で示す（`downing`は`down`中でなければ出ない）。
 
 状態は次の2つである。期限を過ぎた貸出中の枠も`lent`として、その期限を表示する。
 
@@ -201,9 +208,40 @@ machineが定義する全poolの枠と、保持している貸出中の枠をpoo
 | `lent` | 貸出中 |
 | `free` | lease無し。中身は止まっている |
 
+## downの実行とtimeout
+
+`down`は、状態DBのtransactionを握らずに走る。固まった`down`（たとえば応答しないSimulatorの停止）が、同じmachineの他のprocessの`acquire`・`release`・`renew`・`status`を、状態DBのlock待ち（`busy_timeout`の15秒）で失敗させないためである。v0.6.0までは、`down`が`BEGIN IMMEDIATE`のtransactionの中で、時間の上限なしに走っていた。
+
+1. transactionの中で、対象のleaseに「down中」の印（`down_started_at`）を付けてcommitする。
+2. transactionの外で`down`を走らせる。`down_timeout`（pool → `[lease]` → 既定5分）を超えたら、commandのprocess groupにSIGTERMを送り、3秒たっても終わらなければSIGKILLを送る（孫processまで止める）。killしても終わらないprocessは、待つのをやめる。
+3. 新しいtransactionで結果を反映する。成功ならleaseを消す。失敗なら、leaseは貸出中のまま残し、印だけを消す。
+
+印が付いている間の振る舞い。
+
+| 場面 | 振る舞い |
+| -- | -- |
+| 他のholderの`acquire` | その枠は使用中として飛ばす（再利用しない）。`down`を二重に走らせない |
+| 他のprocessの`reclaim`・`acquire`の掃除 | その枠に触れない |
+| `release`（同じholder） | 二重に走らせず、`down`中だと知らせて終了code 1 |
+| `acquire`（同じholder） | 延長せず、返却中だと知らせて終了code 1 |
+| `renew` | 今までどおり期限を延ばす（`down`の結果は変わらない） |
+
+`down`が失敗した場合（timeoutを含む）。
+
+| 項目 | 振る舞い |
+| -- | -- |
+| lease | 貸出中のまま残る。「down中」の印は消え、次の`release`・`reclaim`・`acquire`が`down`をやり直す |
+| 記録 | `down`、続けて`release`または`reclaim`が`ok: false`で、`error`に原因が入る。timeoutは`error`が`timeout（5m0s）を超えたので…`で始まる |
+| 画面 | stderrに枠の名前と原因 |
+| 終了code | `release`・`reclaim`は1。`acquire`は、他に空きがあれば成功、なければ3（`down`の失敗はstderrに出る） |
+
+`down`を走らせたslotctl自体が途中で消えた（kill -9・電源断など）ときは、印が残る。印は`down_timeout`＋約1分（余裕）を過ぎると古いとみなされ、次の`release`・`reclaim`・`acquire`が`down`をやり直す。それまでは、別のprocessは、その枠を`down`中として扱う。
+
+state.dbの版（schema 3）は、この変更で変えていない。`leases`に、既定値0の列`down_started_at`を足すだけである（新しい版のslotctlが最初に開いたときに足す）。v0.6.0以前のslotctlも同じstate.dbを使い続けられるが、その版は印を知らず、従来どおり`down`をtransactionの中で走らせる。
+
 ## commandに渡すenv
 
-`up`・`down`は、そのpoolのcommandである。holderのworktreeをcwdにして`sh -c`で走る。ただし、`down`でholderのdirectoryが無いとき（worktreeを消された後の回収など）は、`slotctl.toml`を見つけた場所（呼んだ側のworktree）をcwdにして走る。`SLOTCTL_HOLDER`は元のholderのままである。`down`は、holderのdirectoryの中身に頼らず、枠の名前・番号・portなどのenvだけで止める物を決める約束にする。commandの出力はstderrへ流れる（`acquire --json`のstdoutを汚さない）。
+`up`・`down`は、そのpoolのcommandである。holderのworktreeをcwdにして`sh -c`で走る（`down`は、timeoutで止められるよう新しいprocess groupで走る）。ただし、`down`でholderのdirectoryが無いとき（worktreeを消された後の回収など）は、`slotctl.toml`を見つけた場所（呼んだ側のworktree）をcwdにして走る。`SLOTCTL_HOLDER`は元のholderのままである。`down`は、holderのdirectoryの中身に頼らず、枠の名前・番号・portなどのenvだけで止める物を決める約束にする。commandの出力はstderrへ流れる（`acquire --json`のstdoutを汚さない）。
 
 | 名前                          | 値                              |
 | ----------------------------- | ------------------------------- |
@@ -222,7 +260,7 @@ machineが定義する全poolの枠と、保持している貸出中の枠をpoo
 | code | 意味                                                                        |
 | ---- | --------------------------------------------------------------------------- |
 | 0    | 成功                                                                        |
-| 1    | その他の失敗（`up`の失敗、`release`・`reclaim`の`down`の失敗、設定・DBの誤りなど）     |
+| 1    | その他の失敗（`up`の失敗、`release`・`reclaim`の`down`の失敗とtimeout、`down`中の枠への`acquire`・`release`、設定・DBの誤りなど）     |
 | 2    | 使い方の誤り（未知の命令・flag・pool、pool未指定の`acquire`、`acquire`・`status`で`slotctl.toml`が無い） |
 | 3    | poolに空きが無い（`acquire`）                                               |
 
@@ -243,7 +281,7 @@ machineが定義する全poolの枠と、保持している貸出中の枠をpoo
 | `project`・`pool`・`slot` | 対象の枠。空きが無くて借りられなかったときは`slot`が無い |
 | `holder` | 対象の借り手。`reclaim`では回収する枠の元のholder |
 | `trigger` | `reclaim`で、きっかけの命令（`acquire`または`reclaim`） |
-| `ok`・`ms`・`error` | 成否・所要ミリ秒・失敗の内容 |
+| `ok`・`ms`・`error` | 成否・所要ミリ秒・失敗の内容（`down`のtimeoutは`timeout（…）`で始まる） |
 
 `acquire`は新しく借りたときと空きが無かったときに書く。回収の失敗も`reclaim`に書く。書くときに、今月を含む直近`log_retention_months`か月より古い記録を消す。
 
@@ -251,6 +289,7 @@ machineが定義する全poolの枠と、保持している貸出中の枠をpoo
 
 - **processの管理**（起動・監視・再起動）。枠の中身は`up`・`down`が作り、slotctlは走らせるだけである。
 - **期限の無い保持**。全てのleaseに期限がある。
+- **timeoutの無い`down`**。`down_timeout`は必ずある（上限を無くす設定は無い）。
 - **資源ごとの知識**（ngrok・emulator・Dockerなど）。資源の扱いは、poolの`up`・`down`に書く。
 - **複数のpoolの枠を、1つのtransactionでまとめて借りること**。まとめて握る物は、1つのpoolにする。
 - 待ち行列、worktree消滅時の回収、reset命令、launchd、サブエージェントの判定、machine全体の上限。

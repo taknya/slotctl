@@ -22,9 +22,11 @@ const (
 	// MachineFileName は、machineの設定file名。
 	MachineFileName = "config.toml"
 
-	defaultTTL       = 10 * time.Minute
-	defaultPortStart = 12000
-	defaultRetention = 3
+	defaultTTL = 10 * time.Minute
+	// DefaultDownTimeout は、downを打ち切るまでの既定の時間。
+	DefaultDownTimeout = 5 * time.Minute
+	defaultPortStart   = 12000
+	defaultRetention   = 3
 )
 
 var (
@@ -41,15 +43,17 @@ type projectFile struct {
 	Lease   struct {
 		TTL          string `toml:"ttl"`
 		ReclaimAfter string `toml:"reclaim_after"`
+		DownTimeout  string `toml:"down_timeout"`
 	} `toml:"lease"`
 	Pools map[string]poolFile `toml:"pools"`
 }
 
 // poolFile は、名前つきpool（[pools.<名前>]）の設定である。
 type poolFile struct {
-	Up    string   `toml:"up"`
-	Down  string   `toml:"down"`
-	Ports []string `toml:"ports"`
+	Up          string   `toml:"up"`
+	Down        string   `toml:"down"`
+	DownTimeout string   `toml:"down_timeout"`
+	Ports       []string `toml:"ports"`
 }
 
 type machinePool struct {
@@ -75,6 +79,8 @@ type Pool struct {
 	PortNames         []string
 	Up                string
 	Down              string
+	// DownTimeout は、downを打ち切るまでの時間。poolの設定、無ければ[lease]の設定、無ければ既定値。必ず1秒以上。
+	DownTimeout time.Duration
 }
 
 // Config は、projectとmachineの設定を合わせた実行時の設定である。
@@ -83,6 +89,7 @@ type Config struct {
 	Root               string
 	TTL                time.Duration
 	ReclaimAfter       time.Duration
+	DownTimeout        time.Duration
 	Named              []Pool
 	Env                map[string]string
 	PortStart          int
@@ -195,6 +202,7 @@ func Load(getenv func(string) string, cwd string) (*Config, error) {
 		Root:               filepath.Dir(path),
 		TTL:                defaultTTL,
 		ReclaimAfter:       30 * time.Minute,
+		DownTimeout:        DefaultDownTimeout,
 		PortStart:          mf.PortStart,
 		LogRetentionMonths: mf.LogRetentionMonths,
 		StateDir:           stateDir,
@@ -215,6 +223,14 @@ func Load(getenv func(string) string, cwd string) (*Config, error) {
 	}
 	if cfg.ReclaimAfter < time.Second {
 		return nil, fmt.Errorf("%s: lease.reclaim_after は1秒以上にしてください", path)
+	}
+	if pf.Lease.DownTimeout != "" {
+		if cfg.DownTimeout, err = time.ParseDuration(pf.Lease.DownTimeout); err != nil {
+			return nil, fmt.Errorf("%s: lease.down_timeout: %w", path, err)
+		}
+	}
+	if cfg.DownTimeout < time.Second {
+		return nil, fmt.Errorf("%s: lease.down_timeout は1秒以上にしてください", path)
 	}
 	for project, mp := range mf.Projects {
 		if !projectNamePattern.MatchString(project) {
@@ -242,7 +258,16 @@ func Load(getenv func(string) string, cwd string) (*Config, error) {
 	}
 	for name := range names {
 		p, defined := pf.Pools[name]
-		cfg.Named = append(cfg.Named, Pool{Name: name, Count: mp.Pools[name].Slots, OperationsDefined: defined, PortNames: p.Ports, Up: p.Up, Down: p.Down})
+		downTimeout := cfg.DownTimeout
+		if p.DownTimeout != "" {
+			if downTimeout, err = time.ParseDuration(p.DownTimeout); err != nil {
+				return nil, fmt.Errorf("%s: pools.%s.down_timeout: %w", path, name, err)
+			}
+			if downTimeout < time.Second {
+				return nil, fmt.Errorf("%s: pools.%s.down_timeout は1秒以上にしてください", path, name)
+			}
+		}
+		cfg.Named = append(cfg.Named, Pool{Name: name, Count: mp.Pools[name].Slots, OperationsDefined: defined, PortNames: p.Ports, Up: p.Up, Down: p.Down, DownTimeout: downTimeout})
 	}
 	sort.Slice(cfg.Named, func(i, j int) bool { return cfg.Named[i].Name < cfg.Named[j].Name })
 	cfg.Env = make(map[string]string, len(mp.Env))

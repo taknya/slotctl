@@ -326,3 +326,103 @@ func TestMachineInventoryChangesPreserveSharedLeases(t *testing.T) {
 		}
 	}
 }
+
+// v0.6.0のstate.db（版3でdown_started_at列が無い）は、版を変えずに列だけ足して開く。
+// 足した後も、v0.6.0のSQL（列を名前で指定するINSERT・SELECT）はそのまま動く。
+func TestOpenAddsDownStartedAtToVersion3WithoutBumpingTheVersion(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, DBName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE projects (name TEXT PRIMARY KEY, port_base INTEGER NOT NULL)`,
+		`CREATE TABLE pool_bands (project TEXT NOT NULL, pool TEXT NOT NULL, port_base INTEGER NOT NULL, PRIMARY KEY (project, pool))`,
+		`CREATE TABLE leases (project TEXT NOT NULL, pool TEXT NOT NULL, slot INTEGER NOT NULL, holder TEXT NOT NULL, acquired_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (project, pool, slot))`,
+		`INSERT INTO leases VALUES ('sapilio', 'dev', 1, '/work/a', 1, 2, 30)`,
+		`PRAGMA user_version = 3`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	for i := 0; i < 2; i++ { // 2回目は、足し済みでも何も壊さない
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		err = s.Tx(ctx, func(tx *sql.Tx) error {
+			var v int
+			if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil || v != 3 {
+				t.Fatalf("版は3のまま（0.6.0も同じstate.dbを開ける）: %d %v", v, err)
+			}
+			ls, err := LeasesOf(ctx, tx, "sapilio")
+			if err != nil || len(ls) != i+1 {
+				t.Fatalf("leaseは保たれる: %+v %v", ls, err)
+			}
+			for _, l := range ls {
+				if l.DownStartedAt != 0 {
+					t.Fatalf("leaseはdown中ではない: %+v", l)
+				}
+			}
+			// v0.6.0のINSERT（down_started_atを書かない）
+			_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO leases(project, pool, slot, holder, acquired_at, renewed_at, expires_at) VALUES ('sapilio', 'dev', 2, '/work/b', 1, 2, 30)`)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+	}
+}
+
+func TestDowningMarkIsGuardedByTheLeaseAndMarker(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	l := Lease{Project: "p", Pool: "dev", Slot: 1, Holder: "a", AcquiredAt: 1, RenewedAt: 1, ExpiresAt: 10}
+	err := s.Tx(ctx, func(tx *sql.Tx) error {
+		if err := InsertLease(ctx, tx, l); err != nil {
+			return err
+		}
+		return MarkDowning(ctx, tx, l, 100)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() Lease {
+		var got Lease
+		err := s.Tx(ctx, func(tx *sql.Tx) error {
+			ls, err := LeasesOf(ctx, tx, "p")
+			if len(ls) == 1 {
+				got = ls[0]
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := read(); got.DownStartedAt != 100 {
+		t.Fatalf("印が付く: %+v", got)
+	}
+	// 別の印（別のprocessが古い印を見てやり直した）を、自分の印では消さない。
+	other := l
+	other.DownStartedAt = 50
+	if err := s.Tx(ctx, func(tx *sql.Tx) error { return ClearDowning(ctx, tx, other) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.DownStartedAt != 100 {
+		t.Fatalf("他の印は消えない: %+v", got)
+	}
+	l.DownStartedAt = 100
+	if err := s.Tx(ctx, func(tx *sql.Tx) error { return ClearDowning(ctx, tx, l) }); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got.DownStartedAt != 0 {
+		t.Fatalf("自分の印は消える: %+v", got)
+	}
+}

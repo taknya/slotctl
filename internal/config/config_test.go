@@ -247,3 +247,34 @@ func TestRepositoryCountPointsToMachineDefinition(t *testing.T) {
 		}
 	}
 }
+
+// downのtimeoutは、既定5分、[lease]で変え、poolごとに上書きできる。
+func TestLoadResolvesDownTimeout(t *testing.T) {
+	load := func(source string) *Config {
+		t.Helper()
+		root, home := t.TempDir(), t.TempDir()
+		write(t, filepath.Join(root, "slotctl.toml"), source)
+		write(t, filepath.Join(home, "config.toml"), "[projects.demo.pools.dev]\nslots=1\n[projects.demo.pools.test]\nslots=1\n[projects.demo.pools.machine-only]\nslots=1\n")
+		cfg, err := Load(env(map[string]string{"SLOTCTL_HOME": home}), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	timeouts := func(cfg *Config) map[string]time.Duration {
+		out := map[string]time.Duration{}
+		for _, p := range cfg.Named {
+			out[p.Name] = p.DownTimeout
+		}
+		return out
+	}
+	cfg := load("project='demo'\n[pools.dev]\n[pools.test]\n")
+	if cfg.DownTimeout != 5*time.Minute || timeouts(cfg)["dev"] != 5*time.Minute {
+		t.Fatalf("既定は5分: %v %v", cfg.DownTimeout, timeouts(cfg))
+	}
+	cfg = load("project='demo'\n[lease]\ndown_timeout='2m'\n[pools.dev]\ndown_timeout='30s'\n[pools.test]\n")
+	got := timeouts(cfg)
+	if cfg.DownTimeout != 2*time.Minute || got["dev"] != 30*time.Second || got["test"] != 2*time.Minute || got["machine-only"] != 2*time.Minute {
+		t.Fatalf("[lease]を既定にし、poolで上書き: %v", got)
+	}
+}
