@@ -358,6 +358,7 @@ func (a *App) release(args []string) error {
 }
 
 type statusSlot struct {
+	NeverReclaim      bool           `json:"never_reclaim,omitempty"`
 	OperationsDefined bool           `json:"operations_defined"`
 	Pool              string         `json:"pool"`
 	Slot              int            `json:"slot"`
@@ -387,7 +388,7 @@ func (a *App) status(args []string) error {
 	if asJSON {
 		out := make([]statusSlot, len(slots))
 		for i, st := range slots {
-			out[i] = statusSlot{Pool: st.Pool, Slot: st.Slot, Name: st.Name, State: st.State, Holder: st.Holder, Downing: st.Downing, Ports: ports.Map(st.Ports), OperationsDefined: st.OperationsDefined}
+			out[i] = statusSlot{NeverReclaim: st.NeverReclaim, Pool: st.Pool, Slot: st.Slot, Name: st.Name, State: st.State, Holder: st.Holder, Downing: st.Downing, Ports: ports.Map(st.Ports), OperationsDefined: st.OperationsDefined}
 			if st.State != lease.Free {
 				out[i].ExpiresAt = a.formatTime(st.ExpiresAt)
 			}
@@ -398,7 +399,7 @@ func (a *App) status(args []string) error {
 		}{s.cfg.Project, out})
 	}
 	tw := tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "POOL\tSLOT\tNAME\tSTATE\tHOLDER\tEXPIRES\tPORT\tOPERATIONS")
+	fmt.Fprintln(tw, "POOL\tSLOT\tNAME\tSTATE\tHOLDER\tEXPIRES\tPORT\tOPERATIONS\tRECLAIM")
 	for _, st := range slots {
 		holder, exp := "-", "-"
 		if st.State != lease.Free {
@@ -412,7 +413,11 @@ func (a *App) status(args []string) error {
 		if st.Downing {
 			state += "（down中）"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", st.Pool, st.Slot, st.Name, state, holder, exp, portList(st.Ports), operations)
+		reclaim := "auto"
+		if st.NeverReclaim {
+			reclaim = "never"
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", st.Pool, st.Slot, st.Name, state, holder, exp, portList(st.Ports), operations, reclaim)
 	}
 	return tw.Flush()
 }

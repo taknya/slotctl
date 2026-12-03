@@ -136,6 +136,9 @@ func (m *Manager) downingActive(l store.Lease, now int64) bool {
 func (m *Manager) due(leases []store.Lease, trigger string, now int64) []store.Lease {
 	var out []store.Lease
 	for _, l := range leases {
+		if pool, ok := m.Cfg.Pool(l.Pool); ok && pool.NeverReclaim {
+			continue
+		}
 		due := l.ExpiresAt <= now
 		if trigger == "reclaim" {
 			due = l.RenewedAt+int64(m.Cfg.ReclaimAfter/time.Second) <= now
@@ -447,6 +450,7 @@ const (
 
 // SlotStatus は、1つの枠の状態である。
 type SlotStatus struct {
+	NeverReclaim      bool
 	OperationsDefined bool
 	Pool              string
 	Slot              int
@@ -490,7 +494,7 @@ func (m *Manager) Status(ctx context.Context) ([]SlotStatus, error) {
 	var out []SlotStatus
 	for i, p := range pools {
 		for slot := 1; slot <= p.Count; slot++ {
-			st := SlotStatus{Pool: p.Name, Slot: slot, Name: m.Cfg.SlotNameIn(p.Name, slot), State: Free, Ports: ports.Assign(p.PortNames, bases[i], slot), OperationsDefined: p.OperationsDefined}
+			st := SlotStatus{NeverReclaim: p.NeverReclaim, Pool: p.Name, Slot: slot, Name: m.Cfg.SlotNameIn(p.Name, slot), State: Free, Ports: ports.Assign(p.PortNames, bases[i], slot), OperationsDefined: p.OperationsDefined}
 			if l, ok := byKey[key{p.Name, slot}]; ok {
 				delete(byKey, key{p.Name, slot})
 				st.State = Lent
@@ -504,6 +508,7 @@ func (m *Manager) Status(ctx context.Context) ([]SlotStatus, error) {
 		for i, p := range pools {
 			if p.Name == l.Pool {
 				st.OperationsDefined = p.OperationsDefined
+				st.NeverReclaim = p.NeverReclaim
 				st.Ports = ports.Assign(p.PortNames, bases[i], l.Slot)
 				break
 			}

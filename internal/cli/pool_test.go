@@ -47,14 +47,15 @@ func acquirePool(t *testing.T, e *testEnv, cwd string, pool ...string) poolAcqui
 
 // poolSlot は、status --json の1要素（poolを含む）である。
 type poolSlot struct {
-	Pool      string         `json:"pool"`
-	Slot      int            `json:"slot"`
-	Name      string         `json:"name"`
-	State     string         `json:"state"`
-	Holder    string         `json:"holder"`
-	ExpiresAt string         `json:"expires_at"`
-	Downing   bool           `json:"downing"`
-	Ports     map[string]int `json:"ports"`
+	NeverReclaim bool           `json:"never_reclaim"`
+	Pool         string         `json:"pool"`
+	Slot         int            `json:"slot"`
+	Name         string         `json:"name"`
+	State        string         `json:"state"`
+	Holder       string         `json:"holder"`
+	ExpiresAt    string         `json:"expires_at"`
+	Downing      bool           `json:"downing"`
+	Ports        map[string]int `json:"ports"`
 }
 
 func statusPools(t *testing.T, e *testEnv, cwd string) []poolSlot {

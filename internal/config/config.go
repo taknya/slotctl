@@ -50,10 +50,11 @@ type projectFile struct {
 
 // poolFile は、名前つきpool（[pools.<名前>]）の設定である。
 type poolFile struct {
-	Up          string   `toml:"up"`
-	Down        string   `toml:"down"`
-	DownTimeout string   `toml:"down_timeout"`
-	Ports       []string `toml:"ports"`
+	ReclaimAfter *string  `toml:"reclaim_after"`
+	Up           string   `toml:"up"`
+	Down         string   `toml:"down"`
+	DownTimeout  string   `toml:"down_timeout"`
+	Ports        []string `toml:"ports"`
 }
 
 type machinePool struct {
@@ -73,6 +74,7 @@ type machineFile struct {
 
 // Pool は、枠の種類（pool）の設定である。
 type Pool struct {
+	NeverReclaim      bool
 	Name              string
 	OperationsDefined bool
 	Count             int
@@ -258,6 +260,9 @@ func Load(getenv func(string) string, cwd string) (*Config, error) {
 	}
 	for name := range names {
 		p, defined := pf.Pools[name]
+		if p.ReclaimAfter != nil && *p.ReclaimAfter != "never" {
+			return nil, fmt.Errorf("%s: pools.%s.reclaim_after は \"never\" のみ指定できます", path, name)
+		}
 		downTimeout := cfg.DownTimeout
 		if p.DownTimeout != "" {
 			if downTimeout, err = time.ParseDuration(p.DownTimeout); err != nil {
@@ -267,7 +272,7 @@ func Load(getenv func(string) string, cwd string) (*Config, error) {
 				return nil, fmt.Errorf("%s: pools.%s.down_timeout は1秒以上にしてください", path, name)
 			}
 		}
-		cfg.Named = append(cfg.Named, Pool{Name: name, Count: mp.Pools[name].Slots, OperationsDefined: defined, PortNames: p.Ports, Up: p.Up, Down: p.Down, DownTimeout: downTimeout})
+		cfg.Named = append(cfg.Named, Pool{Name: name, NeverReclaim: p.ReclaimAfter != nil, Count: mp.Pools[name].Slots, OperationsDefined: defined, PortNames: p.Ports, Up: p.Up, Down: p.Down, DownTimeout: downTimeout})
 	}
 	sort.Slice(cfg.Named, func(i, j int) bool { return cfg.Named[i].Name < cfg.Named[j].Name })
 	cfg.Env = make(map[string]string, len(mp.Env))
