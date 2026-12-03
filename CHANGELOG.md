@@ -2,6 +2,13 @@
 
 版ごとの変更。形式は[Keep a Changelog](https://keepachangelog.com/ja/1.1.0/)に倣う。v0.6.0より前は[Releases](https://github.com/taknya/slotctl/releases)を見る。
 
+## [0.8.0] - 2026-12-03
+
+### 追加したこと
+
+- poolに `reclaim_after = "never"` を指定すると、期限を過ぎても `acquire`・`reclaim` では回収せず、手動の `release` で返す。省略時は共通の設定に従う。pool単位の期間指定はできない。
+- `status` に回収方針を表示し、JSONには回収しないpoolに `never_reclaim: true` を追加する。
+
 ## [0.7.0] - 2026-11-30
 
 固まった`down`が、同じmachineの全てのprocessを止める問題の修正（SOL-2171）。
